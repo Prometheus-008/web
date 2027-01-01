@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RetroMail</title>
+<style>
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;padding:8px;background:#6b6b6b;color:#000;font:14px Tahoma,"MS Sans Serif",sans-serif}
+.win{background:#c0c0c0;border:2px outset #fff;max-width:1000px;margin:auto;padding:4px}
+.bar{background:#000080;color:#fff;font-weight:bold;padding:5px 6px}
+button,input{font:inherit;color:#000;background:#c0c0c0;border:2px outset #fff;padding:4px 10px;min-width:0}
+input{background:#fff;border-style:inset}
+button:active{border-style:inset}
+.tab{font-weight:bold}
+.tab.on{background:#fff;border-style:inset}
+.row{display:flex;gap:6px;margin:6px 0;flex-wrap:wrap;align-items:center}
+.grow{flex:1}
+.main{display:grid;grid-template-columns:240px minmax(0,1fr);gap:8px}
+.pane{background:#fff;border:2px inset #fff;padding:6px;overflow:auto}
+#users{background:#222;list-style-position:inside;padding:6px}
+#log{height:360px;background:#222;color:#eee}
+table{width:100%;border-collapse:collapse}
+th{text-align:left;border-bottom:1px solid #777;color:#bbb}
+td{padding:3px 4px;vertical-align:top;overflow-wrap:anywhere}
+ul{margin:4px 0;padding-left:18px}
+#tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:6px;margin-bottom:6px}
+.tile{background:#222;border:2px inset #fff;padding:4px}
+.tile video{width:100%;aspect-ratio:16/9;object-fit:contain}
+.tile.off video{height:0}
+.chatbox{position:relative}
+#wm{position:absolute;inset:0;overflow:hidden;pointer-events:none;opacity:.08;color:#fff;font-size:18px;line-height:3;word-spacing:30px;user-select:none}
+@media(max-width:600px){.main{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<div class="win">
+  <div class="bar">RetroMail</div>
+  <div id="login" class="row">
+    <input id="name" placeholder="Your name" maxlength="20">
+    <input id="room" value="lobby" maxlength="30">
+    <button id="chatBtn">Enter chat and music</button>
+    <button id="callBtn">Enter voice and video</button>
+    <span id="err"></span>
+  </div>
+  <div id="app" hidden>
+    <div class="row">
+      <button id="chatTab" class="tab">Chat and music</button><button id="callTab" class="tab">Voice and video</button>
+      <span id="controls" class="row" hidden>
+        <button id="micBtn">Mic on</button><button id="camBtn">Camera on</button><button id="shareBtn">Share screen</button>
+      </span>
+      <span id="status"></span>
+    </div>
+    <div class="main">
+      <div>
+        <b>People (max 5)</b>
+        <div class="pane"><ul id="users"></ul></div>
+        <div id="music">
+          <b>Music</b>
+          <div id="player"></div>
+          <div class="pane"><div id="title">Nothing playing</div><ul id="queue"></ul></div>
+          <div class="row"><button id="skip">Vote to skip</button></div>
+          <div class="row"><input id="q" class="grow" placeholder="YouTube link"><button id="add">Add</button></div>
+        </div>
+      </div>
+      <div>
+        <div id="tiles"></div>
+        <div class="chatbox">
+          <div class="pane" id="log"><table><thead><tr><th>From</th><th>Message</th><th>Time</th></tr></thead><tbody id="msgs"></tbody></table></div>
+          <div id="wm"></div>
+        </div>
+        <div class="row"><input id="msg" class="grow" placeholder="Write a message" maxlength="500"><button id="send">Send</button></div>
+      </div>
+    </div>
+  </div>
+</div>
+<script src="/socket.io/socket.io.js"></script>
+<script src="https://www.youtube.com/iframe_api"></script>
+<script>
+const $ = id => document.getElementById(id);
+const socket = io();
+const peers = {}, tiles = {};
+const tracks = { audio: null, video: null };
+let users = {}, call = false, cam = null, screen = null, player, ready = false, music = null, playing = null;
+const el = (tag, text = '') => { const e = document.createElement(tag); e.textContent = text; return e; };
+const enter = (id, fn) => $(id).onkeydown = e => { if (e.key === 'Enter') fn(); };
+
+function join(type) {
+  socket.emit('join', { name: $('name').value, room: $('room').value, type }, async r => {
+    if (r.error) { busy = false; call = null; return $('app').hidden ? $('err').textContent = r.error : $('status').textContent = r.error; }
+    busy = false;
+    call = type === 'call';
+    $('chatTab').classList.toggle('on', !call); $('callTab').classList.toggle('on', call);
+    $('status').textContent = '';
+    $('login').hidden = true; $('app').hidden = false;
+    $('music').hidden = call; $('controls').hidden = !call; $('tiles').hidden = !call;
+    $('log').style.height = call ? '200px' : '';
+    $('wm').textContent = ($('name').value.trim() + ' ' + new Date().toLocaleDateString() + ' ').repeat(60);
+    if (!call) return;
+    busy = true;
+    await toggleMic();
+    busy = false;
+    r.peers.forEach(offer);
+  });
+}
+$('chatBtn').onclick = () => join('chat');
+$('callBtn').onclick = () => join('call');
+// a fresh connection leaves the old room, so the server needs no extra code
+let busy = false;
+function leave() {
+  Object.keys(peers).forEach(drop);
+  Object.keys(tiles).forEach(drop);
+  [tracks.audio, cam, screen].forEach(t => t?.stop());
+  tracks.audio = tracks.video = cam = screen = null;
+  music = playing = null;
+  if (ready) player.stopVideo();
+  $('msgs').replaceChildren(); $('users').replaceChildren(); $('queue').replaceChildren();
+  $('title').textContent = 'Nothing playing';
+}
+function switchTo(type) {
+  if (busy || (socket.connected && call === (type === 'call'))) return;
+  busy = true;
+  socket.disconnect();
+  leave();
+  socket.connect();
+  join(type);
+}
+$('chatTab').onclick = () => switchTo('chat');
+$('callTab').onclick = () => switchTo('call');
+socket.on('disconnect', reason => {
+  if (reason === 'io client disconnect') return;
+  leave(); $('status').textContent = 'Connection lost. Click a tab to rejoin.';
+});
+
+socket.on('chat', m => {
+  const tr = el('tr'), from = el('td', m.from);
+  from.style.color = m.color || '#888';
+  tr.append(from, el('td', m.text), el('td', new Date(m.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })));
+  $('msgs').append(tr);
+  $('log').scrollTop = $('log').scrollHeight;
+});
+function send() { socket.emit('chat', $('msg').value); $('msg').value = ''; }
+$('send').onclick = send; enter('msg', send);
+
+socket.on('users', u => {
+  users = u;
+  $('users').replaceChildren(...Object.values(u).map(p => {
+    const li = el('li', p.name + (call && !p.mic ? ' (muted)' : ''));
+    li.style.color = p.color;
+    return li;
+  }));
+  if (!call) return;
+  Object.keys(u).forEach(tile);
+});
+
+// ---- voice and video ----
+function tile(id) {
+  if (!tiles[id]) {
+    const box = el('div'), label = el('div'), video = el('video');
+    box.className = 'tile';
+    video.autoplay = video.playsInline = true;
+    video.muted = id === socket.id;
+    video.ondblclick = () => video.requestFullscreen();
+    box.append(video, label);
+    $('tiles').append(box);
+    tiles[id] = { box, label, video };
+  }
+  const t = tiles[id], u = users[id];
+  if (u) {
+    t.label.textContent = u.name;
+    t.label.style.color = u.color;
+    t.box.classList.toggle('off', !u.video);
+  }
+  return t;
+}
+function peer(id) {
+  if (peers[id]) return peers[id];
+  const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+  const stream = new MediaStream();
+  pc.onicecandidate = e => e.candidate && socket.emit('signal', { to: id, data: { ice: e.candidate } });
+  pc.ontrack = e => { stream.addTrack(e.track); tile(id).video.srcObject = stream; };
+  return peers[id] = { pc, chain: Promise.resolve() };
+}
+function drop(id) {
+  peers[id]?.pc.close(); delete peers[id];
+  tiles[id]?.box.remove(); delete tiles[id];
+}
+socket.on('left', drop);
+async function offer(id) {
+  const { pc } = peer(id);
+  for (const kind of ['audio', 'video']) {
+    const t = pc.addTransceiver(kind);
+    await t.sender.replaceTrack(tracks[kind]);
+  }
+  await pc.setLocalDescription();
+  socket.emit('signal', { to: id, data: { sdp: pc.localDescription } });
+}
+socket.on('signal', ({ from, data }) => {
+  const p = peer(from);
+  p.chain = p.chain.then(async () => {
+    if (data.ice) return p.pc.addIceCandidate(data.ice);
+    await p.pc.setRemoteDescription(data.sdp);
+    if (data.sdp.type !== 'offer') return;
+    for (const t of p.pc.getTransceivers()) {
+      t.direction = 'sendrecv';
+      await t.sender.replaceTrack(tracks[t.receiver.track.kind]);
+    }
+    await p.pc.setLocalDescription();
+    socket.emit('signal', { to: from, data: { sdp: p.pc.localDescription } });
+  }).catch(console.error);
+});
+
+function publish() {
+  tracks.video = screen || cam;
+  Object.values(peers).forEach(({ pc }) => pc.getTransceivers().forEach(t => t.sender.replaceTrack(tracks[t.receiver.track.kind])));
+  tile(socket.id).video.srcObject = tracks.video ? new MediaStream([tracks.video]) : null;
+  socket.emit('state', { mic: !!tracks.audio?.enabled, video: !!tracks.video });
+  $('micBtn').textContent = tracks.audio?.enabled ? 'Mic off' : 'Mic on';
+  $('camBtn').textContent = cam ? 'Camera off' : 'Camera on';
+  $('shareBtn').textContent = screen ? 'Stop sharing' : 'Share screen';
+}
+const blocked = what => $('status').textContent = what + ' is blocked or unavailable.';
+async function toggleMic() {
+  if (tracks.audio) tracks.audio.enabled = !tracks.audio.enabled;
+  else try { tracks.audio = (await navigator.mediaDevices.getUserMedia({ audio: true })).getAudioTracks()[0]; }
+  catch { blocked('Mic'); }
+  publish();
+}
+$('micBtn').onclick = toggleMic;
+$('camBtn').onclick = async () => {
+  if (cam) { cam.stop(); cam = null; }
+  else try { cam = (await navigator.mediaDevices.getUserMedia({ video: true })).getVideoTracks()[0]; }
+  catch { blocked('Camera'); }
+  publish();
+};
+function stopShare() { screen?.stop(); screen = null; publish(); }
+$('shareBtn').onclick = async () => {
+  if (screen) return stopShare();
+  try { screen = (await navigator.mediaDevices.getDisplayMedia({ video: true })).getVideoTracks()[0]; }
+  catch { return; }
+  screen.onended = stopShare;
+  publish();
+};
+
+// ---- music ----
+window.onYouTubeIframeAPIReady = () => {
+  player = new YT.Player('player', {
+    width: '100%', height: 200,
+    events: {
+      onReady: () => { ready = true; play(); },
+      onStateChange: e => { if (e.data === YT.PlayerState.ENDED) socket.emit('done', music?.now?.id); }
+    }
+  });
+};
+function play() {
+  if (!ready || !music) return;
+  const now = music.now, key = now ? now.id + now.start : null;
+  if (key === playing) return;
+  playing = key;
+  if (!now) return player.stopVideo();
+  player.loadVideoById(now.id, music.elapsed + (Date.now() - music.got) / 1000);
+}
+socket.on('music', m => {
+  music = { ...m, got: Date.now() };
+  $('title').textContent = m.now ? 'Now: ' + m.now.title : 'Nothing playing';
+  $('skip').textContent = 'Vote to skip (' + m.votes + '/' + m.need + ')';
+  $('queue').replaceChildren(...m.queue.map(t => el('li', t.title)));
+  play();
+});
+$('skip').onclick = () => socket.emit('vote');
+function add() {
+  const link = $('q').value.match(/(?:youtu\.be\/|[?&]v=|shorts\/)([\w-]{11})/);
+  if (!link) return $('status').textContent = 'Paste a YouTube link.';
+  socket.emit('add', { id: link[1], title: $('q').value });
+  $('q').value = ''; $('status').textContent = '';
+}
+$('add').onclick = add; enter('q', add);
+</script>
+</body>
+</html>
