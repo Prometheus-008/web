@@ -1,11 +1,15 @@
 const express = require('express');
 const http = require('http');
+const path = require('path');
 const { Server } = require('socket.io');
 
 const app = express();
 const server = http.createServer(app);
 const io = new Server(server);
 app.use(express.static('public'));
+// Also serve the index.html kept next to this file (the static public/ folder
+// used by the deploy zip takes priority when it exists).
+app.get('/', (req, res) => res.sendFile(path.join(__dirname, 'index.html')));
 
 const MAX = 5;
 const KEY = process.env.YT_API_KEY;
@@ -29,7 +33,7 @@ app.get('/search', async (req, res) => {
 
 io.on('connection', socket => {
   let name, room, R;
-  const say = (from, text, color) => io.to(room).emit('chat', { from, text, color, at: Date.now() });
+  const say = (from, text, color, sid) => io.to(room).emit('chat', { from, text, color, sid, at: Date.now() });
   const need = () => Math.ceil(R.users.size / 2);
   const people = () => io.to(room).emit('users', Object.fromEntries(R.users));
   const sync = () => io.to(room).emit('music', {
@@ -64,7 +68,14 @@ io.on('connection', socket => {
 
   socket.on('chat', text => {
     const t = String(text || '').trim().slice(0, 500);
-    if (room && t) say(name, t, R.users.get(socket.id).color);
+    if (!room) return;
+    socket.to(room).emit('typing', { id: socket.id, name, on: false });
+    if (t) say(name, t, R.users.get(socket.id).color, socket.id);
+  });
+
+  // Typing indicators are relayed to everyone else in the room.
+  socket.on('typing', on => {
+    if (room) socket.to(room).emit('typing', { id: socket.id, name, on: !!on });
   });
 
   socket.on('signal', d => {
