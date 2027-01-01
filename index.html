@@ -29,6 +29,17 @@ ul{margin:4px 0;padding-left:18px}
 .tile{background:#222;border:2px inset #fff;padding:4px}
 .tile video{width:100%;aspect-ratio:16/9;object-fit:contain}
 .tile.off video{height:0}
+/* music player as an iPod mini */
+.ipod{width:210px;max-width:100%;margin:4px auto 6px;padding:10px 10px 12px;border-radius:18px;background:linear-gradient(180deg,#f4f4f6,#cfd2d6 55%,#a9adb3);border:2px solid #8b8f95;box-shadow:inset 0 1px 0 #fff,0 2px 4px rgba(0,0,0,.35)}
+.ipod-screen{position:relative;margin:0 auto;padding:5px;background:#111;border:2px solid #2b2b2b;border-radius:8px;box-shadow:inset 0 0 0 2px #666;overflow:hidden}
+.ipod-screen iframe{display:block;width:100%;height:auto;aspect-ratio:4/3;border:0}
+.ipod.hide-screen .ipod-screen{height:0;padding:0;border:0;background:none;box-shadow:none;overflow:visible}
+.ipod.hide-screen #player{position:absolute;left:-9999px;top:0;width:200px;height:150px;opacity:0;pointer-events:none}
+.ipod-wheel{position:relative;width:100px;height:100px;margin:0 auto;border-radius:50%;background:radial-gradient(circle at 50% 40%,#fff,#e3e4e7 60%,#bfc2c7);border:2px solid #9a9da2;box-shadow:inset 0 1px 2px #fff,0 1px 3px rgba(0,0,0,.35);display:flex;align-items:center;justify-content:center;color:#777;font-size:8px;font-weight:bold;letter-spacing:1px;user-select:none}
+.ipod-wheel::before{content:"MENU";position:absolute;top:9px}
+.ipod-wheel::after{content:"\25B6\275A\275A";position:absolute;bottom:9px;font-size:10px;letter-spacing:1px}
+.ipod-center{width:40px;height:40px;border-radius:50%;background:radial-gradient(circle at 50% 35%,#fff,#e4e5e8 70%,#c9ccd0);border:2px solid #a6a9ae;box-shadow:inset 0 1px 1px #fff}
+.typing{height:18px;padding:0 2px;font-size:12px;font-style:italic;color:#555}
 .chatbox{position:relative}
 #wm{position:absolute;inset:0;overflow:hidden;pointer-events:none;opacity:.08;color:#fff;font-size:18px;line-height:3;word-spacing:30px;user-select:none}
 @media(max-width:600px){.main{grid-template-columns:1fr}}
@@ -50,6 +61,7 @@ ul{margin:4px 0;padding-left:18px}
       <span id="controls" class="row" hidden>
         <button id="micBtn">Mic on</button><button id="camBtn">Camera on</button><button id="shareBtn">Share screen</button>
       </span>
+      <button id="soundBtn" title="Notification sound">Sound on</button>
       <span id="status"></span>
     </div>
     <div class="main">
@@ -58,7 +70,11 @@ ul{margin:4px 0;padding-left:18px}
         <div class="pane"><ul id="users"></ul></div>
         <div id="music">
           <b>Music</b>
-          <div id="player"></div>
+          <div class="ipod" id="ipod">
+            <div class="ipod-screen"><div id="player"></div></div>
+            <div class="ipod-wheel" aria-hidden="true"><div class="ipod-center"></div></div>
+          </div>
+          <div class="row"><button id="screenBtn">Hide screen</button></div>
           <div class="pane"><div id="title">Nothing playing</div><ul id="queue"></ul></div>
           <div class="row"><button id="skip">Vote to skip</button></div>
           <div class="row"><input id="q" class="grow" placeholder="YouTube link"><button id="add">Add</button></div>
@@ -71,6 +87,7 @@ ul{margin:4px 0;padding-left:18px}
           <div id="wm"></div>
         </div>
         <div class="row"><input id="msg" class="grow" placeholder="Write a message" maxlength="500"><button id="send">Send</button></div>
+        <div id="typing" class="typing"></div>
       </div>
     </div>
   </div>
@@ -83,6 +100,8 @@ const socket = io();
 const peers = {}, tiles = {};
 const tracks = { audio: null, video: null };
 let users = {}, call = false, cam = null, screen = null, player, ready = false, music = null, playing = null;
+let myName = '', soundOn = localStorage.getItem('soundOn') !== 'off', actx = null;
+const typers = new Map();
 const el = (tag, text = '') => { const e = document.createElement(tag); e.textContent = text; return e; };
 const enter = (id, fn) => $(id).onkeydown = e => { if (e.key === 'Enter') fn(); };
 
@@ -91,6 +110,8 @@ function join(type) {
     if (r.error) { busy = false; call = null; return $('app').hidden ? $('err').textContent = r.error : $('status').textContent = r.error; }
     busy = false;
     call = type === 'call';
+    myName = $('name').value.trim();
+    resumeAudio();
     $('chatTab').classList.toggle('on', !call); $('callTab').classList.toggle('on', call);
     $('status').textContent = '';
     $('login').hidden = true; $('app').hidden = false;
@@ -117,6 +138,8 @@ function leave() {
   if (ready) player.stopVideo();
   $('msgs').replaceChildren(); $('users').replaceChildren(); $('queue').replaceChildren();
   $('title').textContent = 'Nothing playing';
+  typers.clear();
+  $('typing').textContent = '';
 }
 function switchTo(type) {
   if (busy || (socket.connected && call === (type === 'call'))) return;
@@ -139,9 +162,70 @@ socket.on('chat', m => {
   tr.append(from, el('td', m.text), el('td', new Date(m.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })));
   $('msgs').append(tr);
   $('log').scrollTop = $('log').scrollHeight;
+  if (m.from !== myName && m.from !== 'SYSTEM') beep();
 });
-function send() { socket.emit('chat', $('msg').value); $('msg').value = ''; }
+function send() {
+  socket.emit('chat', $('msg').value);
+  $('msg').value = '';
+  clearTimeout(typingTimer);
+  socket.emit('typing', false);
+}
 $('send').onclick = send; enter('msg', send);
+
+// ---- typing indicator ----
+let typingTimer;
+const showTyping = () => {
+  const names = [...typers.values()];
+  $('typing').textContent = !names.length ? ''
+    : names.length === 1 ? names[0] + ' is typing...'
+    : names.slice(0, -1).join(', ') + ' and ' + names.at(-1) + ' are typing...';
+};
+$('msg').addEventListener('input', () => {
+  if (!$('msg').value.trim()) { clearTimeout(typingTimer); return socket.emit('typing', false); }
+  socket.emit('typing', true);
+  clearTimeout(typingTimer);
+  typingTimer = setTimeout(() => socket.emit('typing', false), 1500);
+});
+socket.on('typing', ({ id, name, on }) => {
+  clearTimeout(typers.get(id)?.timer);
+  if (on) typers.set(id, { name, timer: setTimeout(() => { typers.delete(id); showTyping(); }, 4000) });
+  else typers.delete(id);
+  showTyping();
+});
+
+// ---- notification sound ----
+function resumeAudio() {
+  try {
+    actx ||= new (window.AudioContext || window.webkitAudioContext)();
+    if (actx.state === 'suspended') actx.resume();
+  } catch {}
+}
+function beep() {
+  if (!soundOn) return;
+  resumeAudio();
+  if (!actx) return;
+  const t = actx.currentTime;
+  [880, 1320].forEach((f, i) => {
+    const o = actx.createOscillator(), g = actx.createGain();
+    o.type = 'sine';
+    o.frequency.value = f;
+    const s = t + i * 0.12;
+    g.gain.setValueAtTime(0.0001, s);
+    g.gain.linearRampToValueAtTime(0.2, s + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, s + 0.28);
+    o.connect(g).connect(actx.destination);
+    o.start(s);
+    o.stop(s + 0.3);
+  });
+}
+function showSound() { $('soundBtn').textContent = soundOn ? 'Sound on' : 'Sound off'; }
+$('soundBtn').onclick = () => {
+  soundOn = !soundOn;
+  localStorage.setItem('soundOn', soundOn ? 'on' : 'off');
+  showSound();
+  if (soundOn) beep();
+};
+showSound();
 
 socket.on('users', u => {
   users = u;
@@ -186,7 +270,7 @@ function drop(id) {
   peers[id]?.pc.close(); delete peers[id];
   tiles[id]?.box.remove(); delete tiles[id];
 }
-socket.on('left', drop);
+socket.on('left', id => { drop(id); typers.delete(id); showTyping(); });
 async function offer(id) {
   const { pc } = peer(id);
   for (const kind of ['audio', 'video']) {
@@ -269,6 +353,10 @@ socket.on('music', m => {
   play();
 });
 $('skip').onclick = () => socket.emit('vote');
+$('screenBtn').onclick = () => {
+  const hidden = $('ipod').classList.toggle('hide-screen');
+  $('screenBtn').textContent = hidden ? 'Show screen' : 'Hide screen';
+};
 function add() {
   const link = $('q').value.match(/(?:youtu\.be\/|[?&]v=|shorts\/)([\w-]{11})/);
   if (!link) return $('status').textContent = 'Paste a YouTube link.';
